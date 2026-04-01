@@ -1,127 +1,174 @@
 package be.ecam.server
 
-import be.ecam.common.Greeting
-import be.ecam.common.api.HelloResponse
-import be.ecam.common.api.ScheduleItem
-import io.ktor.http.ContentType
-import io.ktor.http.HttpStatusCode
-import io.ktor.serialization.kotlinx.json.json
-import io.ktor.server.application.Application
-import io.ktor.server.application.install
-import io.ktor.server.http.content.staticFiles
+import be.ecam.server.config.AppConfig
+import be.ecam.server.db.DatabaseFactory
+import be.ecam.server.routes.*
+import be.ecam.server.security.JwtConfig
+import com.auth0.jwt.JWT
+import com.auth0.jwt.algorithms.Algorithm
+import io.ktor.http.*
+import io.ktor.serialization.kotlinx.json.*
+import io.ktor.server.application.*
+import io.ktor.server.auth.*
+import io.ktor.server.auth.jwt.*
 import io.ktor.server.netty.EngineMain
-import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.server.response.respond
-import io.ktor.server.response.respondBytes
-import io.ktor.server.response.respondText
-import io.ktor.server.routing.RoutingContext
-import io.ktor.server.routing.get
-import io.ktor.server.routing.route
-import io.ktor.server.routing.routing
-import java.io.File
-import java.nio.file.Paths
+import io.ktor.server.plugins.calllogging.*
+import io.ktor.server.plugins.contentnegotiation.*
+import io.ktor.server.plugins.cors.routing.*
+import io.ktor.server.response.*
+import io.ktor.server.routing.*
+import org.slf4j.event.Level
+import io.ktor.server.plugins.autohead.*
+import io.ktor.server.http.content.*
+import io.ktor.server.plugins.ratelimit.*
+import kotlin.time.Duration.Companion.seconds
+
 
 fun main(args: Array<String>) {
-    // Start Ktor with configuration from application.conf (HTTP)
     EngineMain.main(args)
 }
 
 fun Application.module() {
-    install(ContentNegotiation) { json() }
 
+    // logging
+    install(CallLogging) {
+        level = Level.INFO
+        filter { true }
+    }
 
-    // Serve static WASM app if present and expose simple API
-    routing {
-        // Robust resolver for the WASM app output directory (Option A)
-        fun wasmCandidates(): List<File> {
-            val override = System.getProperty("wasm.dir")?.trim().takeUnless { it.isNullOrEmpty() }
-                ?: System.getenv("WASM_DIR")?.trim().takeUnless { it.isNullOrEmpty() }
+    install(AutoHeadResponse)
 
-            val paths = mutableListOf<String>()
-            if (override != null) paths += override
+    install(RateLimit) {
+        register(RateLimitName("public")) {
+            rateLimiter(limit = 180, refillPeriod = 60.seconds)
+        }
+    }
 
-            // Project-root relative (works if working dir is repo root)
-            paths += listOf(
-                "composeApp/build/dist/wasmJs/productionExecutable",
-                "composeApp/build/dist/wasmJs/developmentExecutable"
+    // json serialization
+    install(ContentNegotiation) {
+        json()
+    }
+
+    // cors
+    install(CORS) {
+        // Dev local (toujours autorisé)
+        allowHost("localhost:8080")
+        allowHost("127.0.0.1:8080")
+        allowHost("localhost:28088")
+        allowHost("127.0.0.1:28088")
+        
+        // Production : Utiliser le domaine configuré via le flake (AppConfig.baseUrl)
+        val prodDomain = AppConfig.domain
+        if (prodDomain != "localhost") {
+            allowHost(prodDomain, schemes = listOf("https"))
+            allowHost("www.$prodDomain", schemes = listOf("https"))  // Optionnel : sous-domaine
+        }
+        
+        // Headers et méthodes
+        allowHeader(HttpHeaders.ContentType)
+        allowHeader(HttpHeaders.Authorization)
+        allowHeader("X-User-Id")
+        allowMethod(HttpMethod.Get)
+        allowMethod(HttpMethod.Head) 
+        allowMethod(HttpMethod.Post)
+        allowMethod(HttpMethod.Put)
+        allowMethod(HttpMethod.Patch)
+        allowMethod(HttpMethod.Delete)
+        allowMethod(HttpMethod.Options)
+        allowCredentials = true
+    }
+
+    // jwt authentication
+    install(Authentication) {
+        jwt("auth-jwt") {
+            realm = JwtConfig.realm
+
+            verifier(
+                JWT
+                    .require(Algorithm.HMAC256(JwtConfig.secret))
+                    .withIssuer(JwtConfig.issuer)
+                    .withAudience(JwtConfig.audience)
+                    .build()
             )
-            // Server-module relative (works if working dir is repoRoot/server)
-            paths += listOf(
-                "../composeApp/build/dist/wasmJs/productionExecutable",
-                "../composeApp/build/dist/wasmJs/developmentExecutable"
-            )
 
-            return paths.map { Paths.get(it).toFile() }
-        }
+            validate { cred ->
+                val id = cred.payload.getClaim("id").asInt()
+                val role = cred.payload.getClaim("role").asString()
 
-        val wasmOut = wasmCandidates().firstOrNull { it.exists() }
-        println(
-            "Working dir: ${System.getProperty("user.dir")} | Using WASM dir: ${wasmOut?.absolutePath ?: "<not found>"}"
-        )
-
-        if (wasmOut != null) {
-            staticFiles("/", wasmOut, index = "index.html")
-        }
-
-        get("/favicon.png") {
-            respondFavIcon()
-        }
-        get("/favicon.ico") {
-            respondFavIcon()
-        }
-
-        // API endpoints kept under /api to avoid collision with index.html routing
-        // Serve index.html at root when WASM output exists; otherwise fall back to legacy greeting
-        if (wasmOut == null) {
-            get("/") {
-                call.respondText("Ktor: ${Greeting().greet()}")
-            }
-        }
-
-        route("/api") {
-            get("/") {
-                call.respondText("Ktor: ${Greeting().greet()}")
-            }
-            get("/hello") {
-                call.respond(HelloResponse(message = "Hello from Ktor server"))
-            }
-            get("/schedule") {
-                // Generate example items for multiple dates until end of 2025
-                val schedule = mutableMapOf<String, List<ScheduleItem>>()
-
-                // A couple of fixed examples around current timeframe
-                schedule["2025-09-30"] = listOf(ScheduleItem("Team sync"), ScheduleItem("Release planning"))
-                schedule["2025-10-01"] = listOf(ScheduleItem("Code review"))
-
-                // Add examples for each remaining month of 2025
-                for (month in 1..12) {
-                    val first = java.time.LocalDate.of(2025, month, 1)
-                    val mid = first.withDayOfMonth(minOf(15, first.lengthOfMonth()))
-                    val last = first.withDayOfMonth(first.lengthOfMonth())
-                    schedule.putIfAbsent(first.toString(), listOf(ScheduleItem("Kickoff ${first.month.name.lowercase().replaceFirstChar { it.titlecase() }}")))
-                    schedule.putIfAbsent(mid.toString(), listOf(ScheduleItem("Mid-month check"), ScheduleItem("Demo prep")))
-                    schedule.putIfAbsent(last.toString(), listOf(ScheduleItem("Retrospective")))
+                if (id != null && !role.isNullOrBlank()) {
+                    JWTPrincipal(cred.payload)
+                } else {
+                    null
                 }
-
-                // Also sprinkle weekly examples on Mondays in Q4 2025
-                var d = java.time.LocalDate.of(2025, 10, 1)
-                while (!d.isAfter(java.time.LocalDate.of(2025, 12, 31))) {
-                    if (d.dayOfWeek == java.time.DayOfWeek.MONDAY) {
-                        schedule.putIfAbsent(d.toString(), listOf(ScheduleItem("Weekly planning")))
-                    }
-                    d = d.plusDays(1)
-                }
-
-                call.respond(schedule)
             }
         }
     }
-}
-suspend fun RoutingContext.respondFavIcon() {
-    val bytes = this::class.java.classLoader.getResourceAsStream("favicon.png")?.readBytes()
-    if (bytes == null) {
-        call.respondText("Not found", status = HttpStatusCode.NotFound)
-    } else {
-        call.respondBytes(bytes, contentType = ContentType.Image.PNG)
+
+    // Database connection
+    DatabaseFactory.connect()
+
+    // Seeds - Décommenter pour peupler la base
+    // CatalogService.seedFormationsFromJson()
+    // CalendarService.seedCourseScheduleFromJson()
+    // CatalogService.seedCourseDetailsFromJson()
+    // ProfessorService.seedProfessorsFromJson()
+
+    // routes
+    routing {
+
+        // Servir les fichiers statiques (comme auth-callback.html)
+        staticResources("/", "static")
+
+        // Routes publiques simples
+        get("/") {
+            call.respondText(
+                "Backend ClacOxygen is running.",
+                ContentType.Text.Plain
+            )
+        }
+
+        get("/health") {
+            call.respond(HttpStatusCode.OK, "OK")
+        }
+
+        // routes API
+        route("/api") {
+
+            // Routes publiques
+            get("/hello") {
+                call.respond(HttpStatusCode.OK, mapOf("message" to "Hello from ClacOxgen backend"))
+            }
+            get("/schedule") {
+                call.respond(HttpStatusCode.OK, emptyMap<String, List<String>>())
+            }
+            imageProxyRoutes()
+            authRoutes()
+            microsoftAuthRoutes()
+
+            //  Routes protégées (JWT) 
+            authenticate("auth-jwt") {
+
+                formationRoutes()
+                blocRoutes()
+                yearRoutes()
+                yearOptionRoutes()
+                seriesNameRoutes()
+                roomRoutes()
+                courseRoutes()
+                courseDetailsRoutes()
+                courseEvaluationRoutes()
+                courseScheduleRoutes()
+                sousCourseRoutes()
+                calendarRoutes()
+                notesStudentRoutes()
+                professorRoutes()
+                studentRoutes()
+                userRoutes()
+                paeStudentRoutes()
+                studentSubmissionsRoutes()
+                courseResourcesRoutes()
+                userCoursesRoutes()
+            }
+        }
     }
 }

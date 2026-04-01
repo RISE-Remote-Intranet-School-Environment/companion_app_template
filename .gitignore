@@ -16,3 +16,18 @@ captures
 !*.xcodeproj/project.xcworkspace/
 !*.xcworkspace/contents.xcworkspacedata
 **/xcshareddata/WorkspaceSettings.xcsettings
+bin/
+
+notes.ipynb
+.vscode/
+.instructions.md
+
+CompanionAppStudent-master/
+
+# cache python
+scripts/__pycache__/
+etapes.md
+scripts/.pytest_cache/
+./instructions.md
+
+!wasm-dist/
